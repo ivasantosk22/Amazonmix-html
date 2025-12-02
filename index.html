@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Amazomix - Filtro de Espécies</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script src="https://cdn.plot.ly/plotly-2.24.1.min.js"></script>
+<script src="https://unpkg.com/simple-statistics@7.8.0/dist/simple-statistics.min.js"></script>
+
+<style>
+    body { font-family: 'Segoe UI', sans-serif; margin: 0; padding: 20px; background-color: #f4f4f9; }
+    .container { max-width: 1200px; margin: 0 auto; }
+    .card { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); margin-bottom: 20px; }
+    button { background-color: #2b7cff; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; font-size: 16px; margin-top: 10px; }
+    button:hover { background-color: #1a5bb8; }
+    #map { height: 500px; width: 100%; border: 1px solid #ddd; }
+    select { padding: 8px; width: 100%; margin-bottom: 5px; border: 1px solid #ccc; border-radius: 4px; }
+    .status { margin-top: 10px; font-weight: bold; color: #555; }
+    .error { color: #d9534f; }
+    .filter-section { background: #eef5ff; padding: 15px; border-radius: 6px; border: 1px solid #bcdbf7; margin-bottom: 15px; }
+</style>
+</head>
+<body>
+
+<div class="container">
+    <div class="card">
+        <h1>🐟 Amazomix Web</h1>
+        <p>Versao teste <b>Seletor de Espécies</b>: Analise do Total ou isole uma espécie específica.</p>
+
+        <div style="display:flex; gap:20px;">
+            <div style="flex:1;">
+                <h3>1. Biologia (Excel Completo)</h3>
+                <input type="file" id="file-bio" multiple accept=".xlsx, .xls, .csv">
+            </div>
+            <div style="flex:1;">
+                <h3>2. Física (CTD)</h3>
+                <input type="file" id="file-phys" accept=".xlsx, .xls, .csv">
+            </div>
+        </div>
+        <button onclick="processarDados()">🚀 Processar Tudo</button>
+        <div id="status-msg" class="status"></div>
+    </div>
+
+    <div id="dashboard" style="display:none;">
+
+        <div class="card filter-section">
+            <h3>🔍 Filtro Principal</h3>
+            <label><b>Escolha qual dado biológico analisar:</b></label>
+            <select id="species-filter" onchange="atualizarDashboardGlobal()" style="font-size: 16px; font-weight: bold; color: #2b7cff;">
+                <option value="TOTAL">TODAS AS ESPÉCIES (Soma Total)</option>
+            </select>
+            <small>Este filtro afeta o Mapa (modo Abundância) e os Gráficos (Eixo Y).</small>
+        </div>
+
+        <div class="card">
+            <h3>🗺️ Mapa & Filtros</h3>
+            <select id="map-mode" onchange="atualizarMapa()" style="width:200px;">
+                <option value="total">Abundância (Selecionada)</option>
+                <option value="dominante">Espécie Dominante (Geral)</option>
+                <option value="cluster">Grupos (K-Means)</option>
+            </select>
+            <div id="map" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="card">
+            <h3>📈 Análises Didáticas</h3>
+            <div style="display:flex; gap:20px;">
+                <div style="flex:1;">
+                    <label>Eixo X:</label><select id="axis-x" onchange="plotScatter()"></select>
+                    <label>Eixo Y:</label><select id="axis-y" onchange="plotScatter()"></select>
+                    <label>Cor / Agrupamento:</label><select id="axis-color" onchange="plotScatter()"></select>
+                    <div id="plot-scatter" style="height: 400px;"></div>
+                </div>
+                <div style="flex:1;">
+                    <button onclick="plotCorrelation()">Matriz de Correlação</button>
+                    <button onclick="plotBoxplot()">Boxplot (Variação)</button>
+                    <div id="plot-secondary" style="height: 350px; margin-top:10px;"></div>
+                </div>
+            </div>
+            <button onclick="baixarCSV()" style="margin-top:10px;">💾 Baixar CSV Consolidado</button>
+        </div>
+    </div>
+</div>
+
+<script>
+    let dfFinal = [];
+    let mapObject = null;
+    let markersLayer = null;
+    let listaEspecies = new Set(); // Armazena nomes únicos de espécies
+
+    const RÓTULOS = {
+        "Temp": "Temperatura (°C)",
+        "Sal": "Salinidade (PSU)",
+        "Dox": "Oxigênio Dissolvido (mg/L)",
+        "Total_Larvas": "Abundância",
+        "Cluster": "Grupo Ambiental (Cluster)",
+        "Dominant_Species": "Espécie Dominante",
+        "Lat": "Latitude",
+        "Lon": "Longitude",
+        "Station": "Estação"
+    };
+
+    function getLabel(key) { return RÓTULOS[key] || key; }
+
+    function tratarComoZero(valor) {
+        if (valor === null || valor === undefined || String(valor).trim() === '') return 0;
+        const strVal = String(valor).replace(',', '.');
+        const n = parseFloat(strVal);
+        return isNaN(n) ? 0 : n;
+    }
+
+    function extrairNumeroEstacao(str) {
+        if (typeof str === 'number') return str;
+        const match = String(str).match(/(\d+)/);
+        return match ? parseInt(match[1]) : null;
+    }
+
+    // Leitura Excel
+    function lerTodasAbasExcel(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                try {
+                    const data = new Uint8Array(e.target.result);
+                    const wb = XLSX.read(data, {type: 'array'});
+                    let todasAsAbas = [];
+                    wb.SheetNames.forEach(sheetName => {
+                        const ws = wb.Sheets[sheetName];
+                        const json = XLSX.utils.sheet_to_json(ws, {header: 1, defval: null});
+                        todasAsAbas.push({name: sheetName, data: json});
+                    });
+                    resolve(todasAsAbas);
+                } catch (err) { reject(err); }
+            };
+            reader.readAsArrayBuffer(file);
+        });
+    }
+
+    function lerArquivoExcelSimples(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                try {
+                    const data = new Uint8Array(e.target.result);
+                    const wb = XLSX.read(data, {type: 'array'});
+                    const ws = wb.Sheets[wb.SheetNames[0]];
+                    const json = XLSX.utils.sheet_to_json(ws, {header: 1, defval: null});
+                    resolve({name: file.name, data: json});
+                } catch (err) { reject(err); }
+            };
+            reader.readAsArrayBuffer(file);
+        });
+    }
+
+    async function processarDados() {
+        const inputBio = document.getElementById('file-bio');
+        const inputPhys = document.getElementById('file-phys');
+        const status = document.getElementById('status-msg');
+        listaEspecies.clear();
+
+        if(inputBio.files.length === 0 || inputPhys.files.length === 0) {
+            alert("Selecione Bio e Phys."); return;
+        }
+
+        status.textContent = "Processando...";
+        status.className = "status";
+
+        try {
+            let bioDict = {};
+            let abasLidas = 0;
+
+            // 1. Processar Bio
+            for (let f of inputBio.files) {
+                const sheets = await lerTodasAbasExcel(f);
+                sheets.forEach(sheet => {
+                    const dadosBio = processarMatrizBio(sheet.data);
+                    const numEstacoes = Object.keys(dadosBio).length;
+                    if (numEstacoes > 0) {
+                        abasLidas++;
+                        for (let estNum in dadosBio) {
+                            if (!bioDict[estNum]) {
+                                bioDict[estNum] = dadosBio[estNum];
+                            } else {
+                                bioDict[estNum].Total_Larvas += dadosBio[estNum].Total_Larvas;
+                                for(let sp in dadosBio[estNum].SpeciesMap) {
+                                    if(!bioDict[estNum].SpeciesMap[sp]) bioDict[estNum].SpeciesMap[sp] = 0;
+                                    bioDict[estNum].SpeciesMap[sp] += dadosBio[estNum].SpeciesMap[sp];
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            if(abasLidas === 0) throw new Error("Nenhuma aba válida encontrada no arquivo Bio.");
+
+            // Coleta todas as espécies e calcula dominantes
+            for(let estNum in bioDict) {
+                let maxCount = -1; let domSp = "Indefinido";
+                for(let sp in bioDict[estNum].SpeciesMap) {
+                    listaEspecies.add(sp); // Adiciona na lista global de espécies
+                    if(bioDict[estNum].SpeciesMap[sp] > maxCount) {
+                        maxCount = bioDict[estNum].SpeciesMap[sp]; domSp = sp;
+                    }
+                }
+                bioDict[estNum].Dominant_Species = maxCount > 0 ? domSp : "Ausente";
+                bioDict[estNum].Dominant_Count = maxCount;
+            }
+
+            // 2. Processar Físico
+            const physRes = await lerArquivoExcelSimples(inputPhys.files[0]);
+            const physList = processarTabelaPhys(physRes.data);
+
+            // 3. Cruzamento
+            dfFinal = [];
+            physList.forEach(phys => {
+                const bio = bioDict[phys.Station];
+                let row = { ...phys };
+
+                // Dados Bio Padrão
+                if (bio) {
+                    row.Total_Larvas = bio.Total_Larvas; // Isso será o "Total Geral"
+                    row.Dominant_Species = bio.Dominant_Species;
+                    row.SpeciesData = bio.SpeciesMap; // Guarda o detalhe para o filtro depois
+                } else {
+                    row.Total_Larvas = 0;
+                    row.Dominant_Species = "Sem Coleta";
+                    row.SpeciesData = {};
+                }
+
+                if(row.Lat && row.Lon) dfFinal.push(row);
+            });
+
+            if (dfFinal.length === 0) throw new Error("Nenhuma estação cruzada.");
+
+            // 4. K-Means
+            calcularKMeans(dfFinal);
+
+            status.textContent = `Sucesso! ${dfFinal.length} estações.`;
+            status.style.color = "green";
+            document.getElementById('dashboard').style.display = 'block';
+
+            popularSelects();
+            iniciarMapa();
+            atualizarDashboardGlobal(); // Plota inicial
+
+        } catch (error) {
+            console.error(error);
+            status.textContent = "Erro: " + error.message;
+            status.className = "status error";
+        }
+    }
+
+    function processarMatrizBio(rows) {
+        if (!rows || rows.length < 2) return {};
+        let headerRowIdx = -1;
+        for(let i=0; i<Math.min(rows.length, 20); i++) {
+            const rowStr = (rows[i]||[]).join(' ').toLowerCase();
+            if(rowStr.includes('esta') || rowStr.includes('p1')) { headerRowIdx = i; break; }
+        }
+        if(headerRowIdx === -1) return {};
+
+        const headerRow = rows[headerRowIdx];
+        const replicaRow = rows[headerRowIdx + 1] || [];
+
+        let taxonColIdx = 0;
+        headerRow.forEach((cell, i) => {
+            const s = String(cell).toLowerCase();
+            if(s.includes('taxon') || s.includes('especie') || s.includes('espécie')) taxonColIdx = i;
+        });
+
+        let stationCols = {};
+        let currentStation = null;
+        for(let c=0; c < headerRow.length; c++) {
+            const cell = headerRow[c];
+            const cellRep = String(replicaRow[c] || '').toLowerCase();
+
+            if(cell && (String(cell).toLowerCase().includes('esta') || String(cell).toLowerCase().includes('p'))) {
+                const num = extrairNumeroEstacao(cell);
+                if(num !== null) currentStation = num;
+            } else if (c === taxonColIdx) currentStation = null;
+
+            const isNumber = !isNaN(parseFloat(cellRep));
+            const isRede = cellRep.includes('rede');
+            const isReplica = (isNumber || isRede) && c !== taxonColIdx;
+
+            if(currentStation !== null && isReplica) stationCols[c] = currentStation;
+        }
+
+        let result = {};
+        for(let i=headerRowIdx+2; i<rows.length; i++) {
+            const row = rows[i] || [];
+            const nomeEspecie = String(row[taxonColIdx] || '').trim();
+            if(!nomeEspecie || nomeEspecie.toLowerCase().includes('total')) continue;
+
+            for(let c in stationCols) {
+                const val = tratarComoZero(row[c]);
+                if(val > 0) {
+                    const stNum = stationCols[c];
+                    if(!result[stNum]) result[stNum] = { Total_Larvas: 0, SpeciesMap: {} };
+                    result[stNum].Total_Larvas += val;
+                    if(!result[stNum].SpeciesMap[nomeEspecie]) result[stNum].SpeciesMap[nomeEspecie] = 0;
+                    result[stNum].SpeciesMap[nomeEspecie] += val;
+                }
+            }
+        }
+        return result;
+    }
+
+    function processarTabelaPhys(rows) {
+        let bestRow = -1; let maxScore = 0; let colMap = {};
+        rows.forEach((row, i) => {
+            if(i > 20) return; if(!row) return;
+            let score = 0;
+            let map = {station:-1, lat:-1, lon:-1, temp:-1, sal:-1, dox:-1};
+            row.forEach((cell, idx) => {
+                const s = String(cell).toLowerCase().trim();
+                if(s.includes('station') || s.includes('esta') || s.includes('ponto')) { score+=2; map.station=idx; }
+                if(s.includes('lat')) { score+=2; map.lat=idx; }
+                if(s.includes('lon')) { score+=2; map.lon=idx; }
+                if(s.includes('temp') || s.includes('t_')) { score+=1; map.temp=idx; }
+                if(s.includes('sal') || s.includes('cond')) { score+=1; map.sal=idx; }
+                if(s.includes('dox') || s.includes('oxi')) { score+=1; map.dox=idx; }
+            });
+            if(score > maxScore) { maxScore = score; bestRow = i; colMap = map; }
+        });
+        if(bestRow === -1 || colMap.station === -1) throw new Error("Cabeçalho CTD não identificado.");
+
+        const data = [];
+        for(let i = bestRow + 1; i < rows.length; i++) {
+            const r = rows[i] || [];
+            const stNum = extrairNumeroEstacao(r[colMap.station]);
+            if(stNum === null) continue;
+            data.push({
+                Station: stNum,
+                Lat: tratarComoZero(r[colMap.lat]),
+                Lon: tratarComoZero(r[colMap.lon]),
+                Temp: tratarComoZero(colMap.temp > -1 ? r[colMap.temp] : 0),
+                Sal: tratarComoZero(colMap.sal > -1 ? r[colMap.sal] : 0),
+                Dox: tratarComoZero(colMap.dox > -1 ? r[colMap.dox] : 0)
+            });
+        }
+        return data;
+    }
+
+    function calcularKMeans(data) {
+        let vectors = [];
+        data.forEach((row, i) => vectors.push([row.Temp, row.Sal]));
+        if(vectors.length < 3) return;
+        const ts = vectors.map(v=>v[0]); const ss = vectors.map(v=>v[1]);
+        const minT=Math.min(...ts), maxT=Math.max(...ts), rangeT=(maxT-minT)||1;
+        const minS=Math.min(...ss), maxS=Math.max(...ss), rangeS=(maxS-minS)||1;
+        const scaled = vectors.map(v => [(v[0]-minT)/rangeT, (v[1]-minS)/rangeS]);
+
+        let k = 3;
+        let centroids = scaled.slice(0, k);
+        while(centroids.length < k) centroids.push([Math.random(), Math.random()]);
+        let assignments = new Array(scaled.length).fill(0);
+
+        for(let iter=0; iter<15; iter++) {
+            assignments = scaled.map(p => {
+                let minDist = Infinity, cIdx = 0;
+                centroids.forEach((c, j) => {
+                    let d = Math.sqrt((p[0]-c[0])**2 + (p[1]-c[1])**2);
+                    if(d < minDist) { minDist = d; cIdx = j; }
+                });
+                return cIdx;
+            });
+            for(let j=0; j<k; j++) {
+                const pts = scaled.filter((_, idx) => assignments[idx] === j);
+                if(pts.length > 0) {
+                    centroids[j] = [
+                        pts.reduce((s,p)=>s+p[0],0)/pts.length,
+                        pts.reduce((s,p)=>s+p[1],0)/pts.length
+                    ];
+                }
+            }
+        }
+        data.forEach((d, i) => d.Cluster = "Grupo " + (assignments[i]+1));
+    }
+
+    // --- INTERFACE DINÂMICA ---
+
+    function popularSelects() {
+        if(!dfFinal.length) return;
+
+        // Popula Filtro de Espécies
+        const spSel = document.getElementById('species-filter');
+        spSel.innerHTML = '<option value="TOTAL">TODAS AS ESPÉCIES (Soma Total)</option>';
+        Array.from(listaEspecies).sort().forEach(sp => {
+            let opt = document.createElement('option');
+            opt.value = sp; opt.text = sp;
+            spSel.appendChild(opt);
+        });
+
+        // Popula Eixos
+        const keys = Object.keys(dfFinal[0]).filter(k => k !== 'SpeciesData'); // Remove objeto interno
+        const nums = keys.filter(k => typeof dfFinal[0][k] === 'number');
+
+        const fill = (id) => {
+            const el = document.getElementById(id); el.innerHTML = '';
+            nums.forEach(n => {
+                let opt = document.createElement('option');
+                opt.value = n; opt.text = getLabel(n); el.appendChild(opt);
+            });
+            if(id === 'axis-color') ['Cluster', 'Dominant_Species'].forEach(c=>el.innerHTML+=`<option value="${c}">${getLabel(c)}</option>`);
+        };
+        fill('axis-x'); fill('axis-y'); fill('axis-color');
+        document.getElementById('axis-x').value = 'Temp';
+        document.getElementById('axis-y').value = 'Total_Larvas';
+        document.getElementById('axis-color').value = 'Cluster';
+    }
+
+    // Função que centraliza a atualização quando o filtro de espécie muda
+    function atualizarDashboardGlobal() {
+        atualizarMapa();
+        plotScatter();
+        plotBoxplot();
+        // Recalcular correlação seria pesado, deixa manual
+    }
+
+    // Helper para pegar valor baseado no filtro
+    function getValAbundancia(row) {
+        const filtro = document.getElementById('species-filter').value;
+        if(filtro === 'TOTAL') return row.Total_Larvas;
+        return row.SpeciesData[filtro] || 0;
+    }
+
+    function iniciarMapa() {
+        if(mapObject) mapObject.remove();
+        const latAvg = dfFinal.reduce((s,d)=>s+d.Lat,0)/dfFinal.length;
+        const lonAvg = dfFinal.reduce((s,d)=>s+d.Lon,0)/dfFinal.length;
+        mapObject = L.map('map').setView([latAvg, lonAvg], 6);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(mapObject);
+        markersLayer = L.layerGroup().addTo(mapObject);
+    }
+
+    function atualizarMapa() {
+        markersLayer.clearLayers();
+        const mode = document.getElementById('map-mode').value;
+        const filtroSp = document.getElementById('species-filter').value;
+        const colors = {"Grupo 1":"#e41a1c", "Grupo 2":"#377eb8", "Grupo 3":"#4daf4a"};
+
+        dfFinal.forEach(d => {
+            let color = '#333'; let r = 6; let info = `<b>${getLabel('Station')}: ${d.Station}</b><br>`;
+
+            // Valor dinâmico da abundância
+            const valAbund = getValAbundancia(d);
+
+            if(mode === 'total') {
+                color = '#ff7f00';
+                // Log scale visual para não ficar gigante
+                r = valAbund > 0 ? Math.sqrt(valAbund)*1.5 + 4 : 3;
+                info += `Abundância (${filtroSp}): ${valAbund}`;
+            } else if(mode === 'cluster') {
+                color = colors[d.Cluster] || '#999'; info += `${getLabel('Cluster')}: ${d.Cluster}`;
+            } else {
+                color = stringToColor(d.Dominant_Species); info += `${getLabel('Dominant_Species')}: ${d.Dominant_Species}`;
+            }
+            L.circleMarker([d.Lat, d.Lon], {
+                color: 'white', weight: 1, fillColor: color, fillOpacity: 0.8, radius: r
+            }).bindPopup(info).addTo(markersLayer);
+        });
+    }
+
+    function plotScatter() {
+        const xKey=document.getElementById('axis-x').value;
+        const yKey=document.getElementById('axis-y').value; // Pode ser 'Total_Larvas' ou outra coisa
+        const cKey=document.getElementById('axis-color').value;
+        const filtroSp = document.getElementById('species-filter').value;
+
+        // Se o eixo escolhido for "Total_Larvas", vamos substituir pelo valor filtrado
+        // Para outros eixos (Temp, Sal), mantemos o original
+        const getData = (key, row) => {
+            if(key === 'Total_Larvas') return getValAbundancia(row);
+            return row[key];
+        };
+
+        const xLabel = getLabel(xKey);
+        // Label Y dinâmico
+        const yLabel = yKey === 'Total_Larvas' ? `Abundância (${filtroSp})` : getLabel(yKey);
+
+        const trace = {
+            x: dfFinal.map(d=>getData(xKey, d)),
+            y: dfFinal.map(d=>getData(yKey, d)),
+            mode: 'markers', type: 'scatter',
+            marker: { size: 10, color: dfFinal.map(d=>d[cKey]), colorscale: 'Viridis' },
+            text: dfFinal.map(d=>`Est: ${d.Station}<br>${yLabel}: ${getData(yKey, d)}`)
+        };
+
+        Plotly.newPlot('plot-scatter', [trace], {
+            title: `${yLabel} vs ${xLabel}`,
+            xaxis: { title: xLabel }, yaxis: { title: yLabel },
+            template: 'plotly_white'
+        });
+    }
+
+    function plotCorrelation() {
+        // Correlação usa sempre os dados brutos (Total), senão fica muito complexo
+        const keys = Object.keys(dfFinal[0]).filter(k=>typeof dfFinal[0][k] === 'number' && k!=='Station');
+        const displayKeys = keys.map(k => getLabel(k));
+        let z = [];
+        for(let i of keys) {
+            let row = [];
+            for(let j of keys) {
+                const v1 = dfFinal.map(d=>d[i]); const v2 = dfFinal.map(d=>d[j]);
+                row.push(ss.sampleCorrelation(v1, v2));
+            }
+            z.push(row);
+        }
+        Plotly.newPlot('plot-secondary', [{
+            z:z, x:displayKeys, y:displayKeys, type:'heatmap', colorscale:'RdBu', zmin:-1, zmax:1
+        }]);
+    }
+
+    function plotBoxplot() {
+        const filtroSp = document.getElementById('species-filter').value;
+        const trace = {
+            y: dfFinal.map(d=>getValAbundancia(d)), // Usa valor filtrado
+            x: dfFinal.map(d=>d.Cluster),
+            type:'box', boxpoints:'all', name: filtroSp
+        };
+        Plotly.newPlot('plot-secondary', [trace], {
+            title: `Distribuição (${filtroSp})`,
+            yaxis: { title: `Abundância` }
+        });
+    }
+
+    function baixarCSV() {
+        // Remove o objeto complexo antes de salvar
+        const cleanData = dfFinal.map(row => {
+            const { SpeciesData, ...rest } = row;
+            return rest;
+        });
+        const ws = XLSX.utils.json_to_sheet(cleanData);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "Dados");
+        XLSX.writeFile(wb, "amazomix_final.csv");
+    }
+
+    function stringToColor(str) {
+        let hash = 0;
+        for (let i = 0; i < str.length; i++) hash = str.charCodeAt(i) + ((hash << 5) - hash);
+        const c = (hash & 0x00FFFFFF).toString(16).toUpperCase();
+        return '#' + "00000".substring(0, 6 - c.length) + c;
+    }
+</script>
+</body>
+</html>
